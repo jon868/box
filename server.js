@@ -13,7 +13,10 @@
 // funcionan los enlaces que ha generado el propio servidor. Cambiar el secreto invalida todos.
 //
 // Niveles de acceso: MCP_SECRET da acceso completo. MCP_SECRET_LIMITADO (opcional) abre el mismo conector
-// con acceso limitado: buscar_oportunidades no devuelve importes, presupuestos ni documentos económicos.
+// con acceso limitado: buscar_oportunidades no devuelve importes, presupuestos ni documentos económicos, no hay
+// box_list_folder, box_search ni escritura, y box_read_file / box_get_image / box_get_download_link / box_get_item
+// solo abren archivos que hayan salido de las herramientas buscar_* (fotos, dossieres, catálogos y documentos no
+// económicos de las oportunidades).
 
 import express from "express";
 import crypto from "node:crypto";
@@ -562,6 +565,37 @@ async function cargarOportunidades() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Acceso limitado (MCP_SECRET_LIMITADO): solo se abren archivos que dan las herramientas buscar_*
+// (fotos, dossieres, catálogos y documentos no económicos de las oportunidades). Sin navegar ni buscar por Box.
+// ---------------------------------------------------------------------------
+let cacheIdsLimitado = { clave: null, ids: new Set() };
+
+function idsLimitado() {
+  const clave = [indice.cargadoEn, dossieres.cargadoEn, catalogos.cargadoEn, oportunidades.cargadoEn].join("|");
+  if (cacheIdsLimitado.clave === clave) return cacheIdsLimitado.ids;
+  const ids = new Set();
+  const add = (id) => id && ids.add(String(id));
+  for (const f of indice.fotos) add(f.id);
+  for (const d of dossieres.lista) for (const a of d.archivos || []) add(a.id);
+  for (const c of catalogos.lista) for (const e of c.ediciones || []) for (const a of e.archivos || []) add(a.id);
+  const docs = (lista) => {
+    for (const d of lista || []) if (d && !ECONOMICO_RE.test(`${d.tipo} ${d.descripcion || ""}`)) add(d.id);
+  };
+  for (const o of oportunidades.lista) {
+    docs(o.propuesta?.documentos);
+    docs(o.proyecto?.documentos);
+    docs(o.mapa?.documentos_clave);
+  }
+  cacheIdsLimitado = { clave, ids };
+  return ids;
+}
+
+function comprobarLimitado(nivel, fileId) {
+  if (nivel === "limitado" && !idsLimitado().has(String(fileId)))
+    throw new BoxError(403, "Con acceso limitado solo se pueden abrir los archivos que devuelven las herramientas buscar_*");
+}
+
 // Ficha para la respuesta. nivel "limitado": sin importes, presupuestos ni documentos económicos.
 function fichaOportunidad(o, { detalle, limitado }) {
   const p = o.propuesta || {};
@@ -668,8 +702,10 @@ function buildServer({ conMiniaturas = false, nivel = "completo" } = {}) {
   const M = miniaturasActivas && conMiniaturas;
   const lista = (it) => (M ? slimConMiniatura(it) : slim(it));
   const RO = { readOnlyHint: true, openWorldHint: true };
+  // Acceso limitado: ni navegar carpetas, ni buscar en todo Box, ni escribir; los archivos, solo los de buscar_*
+  const soloCompleto = nivel === "limitado";
 
-  server.registerTool(
+  if (!soloCompleto) server.registerTool(
     "box_list_folder",
     {
       title: "Listar carpeta de Box",
@@ -700,7 +736,7 @@ function buildServer({ conMiniaturas = false, nivel = "completo" } = {}) {
     })
   );
 
-  server.registerTool(
+  if (!soloCompleto) server.registerTool(
     "box_search",
     {
       title: "Buscar en Box",
@@ -754,6 +790,8 @@ function buildServer({ conMiniaturas = false, nivel = "completo" } = {}) {
       annotations: RO,
     },
     safe(async ({ id, type }) => {
+      if (soloCompleto && type === "folder") throw new BoxError(403, "Con acceso limitado no se pueden consultar carpetas");
+      comprobarLimitado(nivel, id);
       const it = await getItem(type, id);
       return ok({ ...slim(it), description: it.description || undefined, created_at: it.created_at, extension: it.extension });
     })
@@ -772,6 +810,7 @@ function buildServer({ conMiniaturas = false, nivel = "completo" } = {}) {
       annotations: RO,
     },
     safe(async ({ file_id, max_chars }) => {
+      comprobarLimitado(nivel, file_id);
       const f = await getItem("file", file_id);
       const ext = (f.extension || "").toLowerCase();
       let text;
@@ -814,6 +853,7 @@ function buildServer({ conMiniaturas = false, nivel = "completo" } = {}) {
       annotations: RO,
     },
     safe(async ({ file_id, size }) => {
+      comprobarLimitado(nivel, file_id);
       const f = await getItem("file", file_id);
       const res = await getRepresentation(file_id, `[jpg?dimensions=${size}x${size}]`);
       if (!res) return fail(`Box no puede generar una vista previa de «${f.name}».`);
@@ -840,6 +880,7 @@ function buildServer({ conMiniaturas = false, nivel = "completo" } = {}) {
       annotations: RO,
     },
     safe(async ({ file_id }) => {
+      comprobarLimitado(nivel, file_id);
       const f = await getItem("file", file_id);
       const res = await box(`/files/${encodeURIComponent(file_id)}/content`, { raw: true, redirect: "manual" });
       const url = res.headers.get("location");
@@ -1164,7 +1205,7 @@ function buildServer({ conMiniaturas = false, nivel = "completo" } = {}) {
     })
   );
 
-  if (CFG.enableWrite) {
+  if (CFG.enableWrite && !soloCompleto) {
     const RW = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
 
     server.registerTool(
